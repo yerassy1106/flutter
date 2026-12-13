@@ -1,0 +1,1321 @@
+﻿// FILE: lib\app.dart
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import 'features/auth/auth_model.dart';
+import 'features/auth/login_screen.dart';
+import 'features/settings/settings_model.dart';
+import 'features/users/users_screen.dart';
+
+class App extends StatelessWidget {
+  const App({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = context.watch<SettingsModel>().dark;
+    return MaterialApp(
+      title: 'Users',
+      themeMode: dark ? ThemeMode.dark : ThemeMode.light,
+      theme: ThemeData(colorSchemeSeed: Colors.indigo),
+      darkTheme: ThemeData(
+        colorSchemeSeed: Colors.indigo,
+        brightness: Brightness.dark,
+      ),
+      home: const AuthGate(),
+    );
+  }
+}
+
+class AuthGate extends StatelessWidget {
+  const AuthGate({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final signedIn = context.watch<AuthModel>().signedIn;
+    return signedIn ? const UsersScreen() : const LoginScreen();
+  }
+}
+
+// FILE: lib\main.dart
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'app.dart';
+import 'core/api/api_client.dart';
+import 'core/storage/secure_store.dart';
+import 'features/auth/auth_model.dart';
+import 'features/profile/profile_model.dart';
+import 'features/settings/settings_model.dart';
+import 'features/users/fake_user_repository.dart';
+import 'features/users/user_repository.dart';
+import 'features/users/users_cache.dart';
+import 'features/users/users_model.dart';
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  final prefs = SharedPreferencesAsync();
+  final dark = await prefs.getBool('darkMode') ?? false;
+  final city = await prefs.getString('cityFilter');
+  final savedAvatar = await prefs.getString('avatarPath');
+  final avatar = savedAvatar != null && File(savedAvatar).existsSync()
+      ? savedAvatar
+      : null;
+  const store = SecureStore();
+  final token = await store.readToken();
+  final api = ApiClient(readToken: store.readToken);
+
+  final UserRepository repo = HttpUserRepository(api, UsersCache());
+  //final UserRepository repo = FakeUserRepository();
+
+  runApp(
+    MultiProvider(
+      providers: [
+        Provider<SecureStore>.value(value: store),
+        ChangeNotifierProvider(
+          create: (_) => SettingsModel(prefs, dark: dark, city: city),
+        ),
+        ChangeNotifierProvider(create: (_) => AuthModel(store, token: token)),
+        ChangeNotifierProvider(
+          create: (_) => ProfileModel(prefs, avatarPath: avatar),
+        ),
+        ChangeNotifierProvider(
+          create: (_) {
+            final model = UsersModel(repo);
+            unawaited(model.load());
+            return model;
+          },
+        ),
+      ],
+      child: const App(),
+    ),
+  );
+}
+
+// FILE: lib\core\api\api_client.dart
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:http/http.dart' as http;
+
+import 'api_exception.dart';
+
+class ApiClient {
+  ApiClient({http.Client? client, this._readToken})
+      : _client = client ?? http.Client();
+
+  static const _base = 'https://jsonplaceholder.typicode.com';
+  static const _timeout = Duration(seconds: 10);
+  final http.Client _client;
+  final Future<String?> Function()? _readToken;
+
+  Future<Map<String, String>> _headers() async => {
+    'Accept': 'application/json',
+    if (await _readToken?.call() case final t?) 'Authorization': 'Bearer $t',
+  };
+
+  Uri _uri(String path) => Uri.parse('$_base$path');
+
+  Future<Object?> getJson(String path) =>
+      _send(() async => _client.get(_uri(path), headers: await _headers()));
+
+  Future<Object?> postJson(String path, Map<String, Object?> body) => _send(
+        () async => _client.post(
+      _uri(path),
+      headers: {...await _headers(), 'Content-Type': 'application/json'},
+      body: jsonEncode(body),
+    ),
+  );
+
+  Future<Object?> _send(Future<http.Response> Function() request) async {
+    try {
+      final res = await request().timeout(_timeout);
+      final code = res.statusCode;
+      if (code < 200 || code >= 300) {
+        throw switch (code) {
+          404 => NotFoundException(),
+          >= 500 => ServerException(code),
+          _ => HttpStatusException(code),
+        };
+      }
+      return jsonDecode(res.body);
+    } on SocketException {
+      throw const NoConnectionException();
+    } on http.ClientException {
+      throw const NoConnectionException();
+    } on TimeoutException {
+      throw const RequestTimeoutException();
+    } on FormatException {
+      throw const BadResponseException();
+    }
+  }
+}
+
+// FILE: lib\core\api\api_exception.dart
+sealed class ApiException implements Exception {
+  const ApiException(this.message);
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
+final class NoConnectionException extends ApiException {
+  const NoConnectionException() : super('No connection');
+}
+
+final class RequestTimeoutException extends ApiException {
+  const RequestTimeoutException() : super('The server took too long');
+}
+
+final class HttpStatusException extends ApiException {
+  HttpStatusException(this.statusCode) : super('Server answered $statusCode');
+  final int statusCode;
+}
+
+final class NotFoundException extends HttpStatusException {
+  NotFoundException() : super(404);
+}
+
+final class ServerException extends HttpStatusException {
+  ServerException(super.statusCode);
+}
+
+final class BadResponseException extends ApiException {
+  const BadResponseException([
+    super.message = 'Unexpected answer from the server',
+  ]);
+}
+
+// FILE: lib\core\storage\secure_store.dart
+import 'package:flutter/services.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+
+class SecureStore {
+  const SecureStore();
+  static const _key = 'auth_token';
+  final FlutterSecureStorage _storage = const FlutterSecureStorage();
+  Future<void> saveToken(String token) =>
+      _storage.write(key: _key, value: token);
+
+  Future<String?> readToken() async {
+    try {
+      return await _storage.read(key: _key);
+    } on PlatformException {
+      await _storage.delete(key: _key);
+      return null;
+    }
+  }
+
+  Future<void> clear() => _storage.delete(key: _key);
+}
+
+// FILE: lib\features\auth\auth_model.dart
+import 'package:flutter/foundation.dart';
+
+import '../../core/storage/secure_store.dart';
+
+class AuthException implements Exception {
+  const AuthException(this.message);
+  final String message;
+}
+
+class AuthModel extends ChangeNotifier {
+  AuthModel(this._store, {String? token}) : _signedIn = token != null;
+  final SecureStore _store;
+  bool _signedIn;
+  bool get signedIn => _signedIn;
+
+  Future<void> login(String email, String password) async {
+    await Future<void>.delayed(const Duration(seconds: 1));
+    if (password.length < 8) {
+      throw const AuthException('Password must be at least 8 characters');
+    }
+    await _store.saveToken('tok_${email.hashCode}');
+    _signedIn = true;
+    notifyListeners();
+  }
+
+  Future<void> logout() async {
+    await _store.clear();
+    _signedIn = false;
+    notifyListeners();
+  }
+}
+
+// FILE: lib\features\auth\login_screen.dart
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import 'auth_model.dart';
+
+class LoginScreen extends StatefulWidget {
+  const LoginScreen({super.key});
+
+  @override
+  State<LoginScreen> createState() => _LoginScreenState();
+}
+
+class _LoginScreenState extends State<LoginScreen> {
+  final _formKey = GlobalKey<FormState>();
+  final _email = TextEditingController();
+  final _password = TextEditingController();
+  bool _busy = false;
+
+  @override
+  void dispose() {
+    _email.dispose();
+    _password.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (!(_formKey.currentState?.validate() ?? false)) return;
+    final auth = context.read<AuthModel>();
+    final messenger = ScaffoldMessenger.of(context);
+    setState(() => _busy = true);
+    try {
+      await auth.login(_email.text.trim(), _password.text);
+    } on AuthException catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text(e.message)));
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: SafeArea(
+        child: Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(24),
+            child: Form(
+              key: _formKey,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    'Sign in',
+                    style: Theme.of(context).textTheme.headlineMedium,
+                  ),
+                  const SizedBox(height: 24),
+                  TextFormField(
+                    controller: _email,
+                    keyboardType: TextInputType.emailAddress,
+                    decoration: const InputDecoration(
+                      labelText: 'Email',
+                      border: OutlineInputBorder(),
+                    ),
+                    validator: (v) {
+                      final s = v?.trim() ?? '';
+                      return s.contains('@') ? null : 'Enter a valid email';
+                    },
+                  ),
+                  const SizedBox(height: 16),
+                  TextFormField(
+                    controller: _password,
+                    obscureText: true,
+                    decoration: const InputDecoration(
+                      labelText: 'Password',
+                      border: OutlineInputBorder(),
+                    ),
+                    validator: (v) =>
+                    (v ?? '').length >= 8 ? null : 'At least 8 characters',
+                  ),
+                  const SizedBox(height: 24),
+                  FilledButton(
+                    onPressed: _busy ? null : _submit,
+                    child: _busy
+                        ? const SizedBox(
+                      height: 20,
+                      width: 20,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                        : const Text('Sign in'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// FILE: lib\features\profile\profile_model.dart
+// ignore_for_file: prefer_initializing_formals
+import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+class ProfileModel extends ChangeNotifier {
+  ProfileModel(this._prefs, {String? avatarPath}) : _avatarPath = avatarPath;
+  final SharedPreferencesAsync _prefs;
+  String? _avatarPath;
+  String? get avatarPath => _avatarPath;
+
+  Future<void> setAvatar(String path) async {
+    _avatarPath = path;
+    notifyListeners();
+    await _prefs.setString('avatarPath', path);
+  }
+}
+
+// FILE: lib\features\profile\profile_screen.dart
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:permission_handler/permission_handler.dart';
+import 'package:provider/provider.dart';
+
+import 'profile_model.dart';
+
+class ProfileScreen extends StatefulWidget {
+  const ProfileScreen({super.key});
+
+  @override
+  State<ProfileScreen> createState() => _ProfileScreenState();
+}
+
+class _ProfileScreenState extends State<ProfileScreen> {
+  final _picker = ImagePicker();
+
+  Future<XFile?> _pick(ImageSource source) =>
+      _picker.pickImage(source: source, maxWidth: 1024, imageQuality: 85);
+
+  Future<void> _choosePhoto() async {
+    final picked = await _pick(ImageSource.gallery);
+    await _save(picked);
+  }
+
+  Future<void> _takePhoto() async {
+    final status = await Permission.camera.request();
+    if (!mounted) return;
+
+    switch (status) {
+      case PermissionStatus.granted ||
+      PermissionStatus.limited ||
+      PermissionStatus.provisional:
+        final picked = await _pick(ImageSource.camera);
+        await _save(picked);
+      case PermissionStatus.denied:
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'The camera is needed only to take your profile photo. '
+                  'You can allow it next time, or choose a photo from the gallery.',
+            ),
+          ),
+        );
+      case PermissionStatus.restricted:
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('The camera is restricted on this device.'),
+          ),
+        );
+      case PermissionStatus.permanentlyDenied:
+        await _showSettingsDialog();
+    }
+  }
+
+  Future<void> _showSettingsDialog() async {
+    final open = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Camera is turned off'),
+        content: const Text(
+          'You blocked the camera for this app. To take a photo, allow '
+              'Camera in the app settings. You can still choose a photo '
+              'from the gallery.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Not now'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Open settings'),
+          ),
+        ],
+      ),
+    );
+    if (open ?? false) await openAppSettings();
+  }
+
+  Future<void> _save(XFile? picked) async {
+    if (picked == null) return;
+    final dir = await getApplicationDocumentsDirectory();
+    final saved = await File(picked.path).copy('${dir.path}/avatar.jpg');
+    await FileImage(saved).evict();
+    if (!mounted) return;
+    await context.read<ProfileModel>().setAvatar(saved.path);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final path = context.watch<ProfileModel>().avatarPath;
+
+    return Scaffold(
+      appBar: AppBar(title: const Text('Profile')),
+      body: Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              CircleAvatar(
+                radius: 64,
+                backgroundImage: path == null ? null : FileImage(File(path)),
+                child: path == null
+                    ? const Text('U', style: TextStyle(fontSize: 40))
+                    : null,
+              ),
+              const SizedBox(height: 24),
+              FilledButton.icon(
+                onPressed: _choosePhoto,
+                icon: const Icon(Icons.photo_library_outlined),
+                label: const Text('Choose photo'),
+              ),
+              const SizedBox(height: 12),
+              OutlinedButton.icon(
+                onPressed: _takePhoto,
+                icon: const Icon(Icons.photo_camera_outlined),
+                label: const Text('Take photo'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// FILE: lib\features\settings\settings_model.dart
+// ignore: prefer_initializing_formals
+import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+class SettingsModel extends ChangeNotifier {
+  SettingsModel(this._prefs, {required this._dark, this._city});
+
+  final SharedPreferencesAsync _prefs;
+  bool _dark;
+  String? _city;
+  bool get dark => _dark;
+  String? get city => _city;
+
+  Future<void> setDark(bool v) async {
+    _dark = v;
+    notifyListeners();
+    await _prefs.setBool('darkMode', v);
+  }
+
+  Future<void> setCity(String? c) async {
+    _city = c;
+    notifyListeners();
+    if (c == null) {
+      await _prefs.remove('cityFilter');
+    } else {
+      await _prefs.setString('cityFilter', c);
+    }
+  }
+}
+
+// FILE: lib\features\settings\settings_screen.dart
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import '../auth/auth_model.dart';
+import '../users/users_model.dart';
+import 'settings_model.dart';
+
+class SettingsScreen extends StatelessWidget {
+  const SettingsScreen({super.key});
+
+  Future<void> _signOut(BuildContext context) async {
+    final nav = Navigator.of(context);
+    await context.read<AuthModel>().logout();
+    nav.popUntil((route) => route.isFirst);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final settings = context.watch<SettingsModel>();
+    final cities = context.watch<UsersModel>().cities;
+    final selected = cities.contains(settings.city) ? settings.city : null;
+
+    return Scaffold(
+      appBar: AppBar(title: const Text('Settings')),
+      body: ListView(
+        children: [
+          SwitchListTile(
+            title: const Text('Dark mode'),
+            value: settings.dark,
+            onChanged: settings.setDark,
+          ),
+          Padding(
+            padding: const EdgeInsets.all(16),
+            child: DropdownButtonFormField<String?>(
+              key: ValueKey('$selected-${cities.length}'),
+              initialValue: selected,
+              decoration: const InputDecoration(
+                labelText: 'City filter',
+                border: OutlineInputBorder(),
+              ),
+              items: [
+                const DropdownMenuItem<String?>(
+                  value: null,
+                  child: Text('All cities'),
+                ),
+                for (final c in cities)
+                  DropdownMenuItem<String?>(value: c, child: Text(c)),
+              ],
+              onChanged: settings.setCity,
+            ),
+          ),
+          const Divider(),
+          ListTile(
+            leading: const Icon(Icons.logout),
+            title: const Text('Sign out'),
+            onTap: () => _signOut(context),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// FILE: lib\features\users\fake_user_repository.dart
+import '../../core/api/api_exception.dart';
+import 'user.dart';
+import 'user_repository.dart';
+
+class FakeUserRepository implements UserRepository {
+  FakeUserRepository({this.fail = false, this.delay = Duration.zero});
+
+  final bool fail;
+  final Duration delay;
+
+  static final List<User> _users = [
+    User.fromJson(const {
+      'id': 1,
+      'name': 'Leanne Graham',
+      'username': 'Bret',
+      'email': 'Sincere@april.biz',
+      'address': {
+        'street': 'Kulas Light',
+        'suite': 'Apt. 556',
+        'city': 'Gwenborough',
+        'zipcode': '92998-3874',
+        'geo': {'lat': '-37.3159', 'lng': '81.1496'},
+      },
+      'phone': '1-770-736-0988 x56442',
+      'website': 'hildegard.org',
+      'company': {
+        'name': 'Romaguera-Crona',
+        'catchPhrase': 'Multi-layered client-server neural-net',
+        'bs': 'harness real-time e-markets',
+      },
+    }),
+    User.fromJson(const {
+      'id': 2,
+      'name': 'Ervin Howell',
+      'username': 'Antonette',
+      'email': 'Shanna@melissa.tv',
+      'address': {
+        'street': 'Victor Plains',
+        'suite': 'Suite 879',
+        'city': 'Wisokyburgh',
+        'zipcode': '90566-7771',
+        'geo': {'lat': '-43.9509', 'lng': '-34.4618'},
+      },
+      'phone': '010-692-6593 x09125',
+      'website': 'anastasia.net',
+      'company': {
+        'name': 'Deckow-Crist',
+        'catchPhrase': 'Proactive didactic contingency',
+        'bs': 'synergize scalable supply-chains',
+      },
+    }),
+  ];
+
+  Future<void> _gate() async {
+    if (delay > Duration.zero) await Future<void>.delayed(delay);
+    if (fail) throw const NoConnectionException();
+  }
+
+  @override
+  Future<UsersResult> getAll() async {
+    await _gate();
+    return (items: _users, fromCache: false);
+  }
+
+  @override
+  Future<User> getById(int id) async {
+    await _gate();
+    return _users.firstWhere((u) => u.id == id);
+  }
+
+  @override
+  Future<User> create(User draft) async {
+    await _gate();
+    return draft;
+  }
+}
+
+// FILE: lib\features\users\user.dart
+class Geo {
+  const Geo({required this.lat, required this.lng});
+  final double lat;
+  final double lng;
+
+  factory Geo.fromJson(Map<String, dynamic> j) => Geo(
+    lat: double.parse(j['lat'] as String),
+    lng: double.parse(j['lng'] as String),
+  );
+
+  Map<String, dynamic> toJson() => {'lat': '$lat', 'lng': '$lng'};
+}
+
+class Address {
+  const Address({
+    required this.street,
+    required this.suite,
+    required this.city,
+    required this.zipcode,
+    required this.geo,
+  });
+  final String street;
+  final String suite;
+  final String city;
+  final String zipcode;
+  final Geo geo;
+
+  factory Address.fromJson(Map<String, dynamic> j) => Address(
+    street: j['street'] as String,
+    suite: j['suite'] as String,
+    city: j['city'] as String,
+    zipcode: j['zipcode'] as String,
+    geo: Geo.fromJson(j['geo'] as Map<String, dynamic>),
+  );
+
+  Map<String, dynamic> toJson() => {
+    'street': street,
+    'suite': suite,
+    'city': city,
+    'zipcode': zipcode,
+    'geo': geo.toJson(),
+  };
+}
+
+class User {
+  const User({
+    required this.id,
+    required this.name,
+    required this.username,
+    required this.email,
+    required this.phone,
+    required this.website,
+    required this.address,
+  });
+  final int id;
+  final String name;
+  final String username;
+  final String email;
+  final String phone;
+  final String website;
+  final Address address;
+
+  String get phoneDigits =>
+      phone.split(RegExp('[xX]')).first.replaceAll(RegExp(r'[^0-9+]'), '');
+
+  factory User.fromJson(Map<String, dynamic> j) => User(
+    id: j['id'] as int,
+    name: j['name'] as String,
+    username: j['username'] as String,
+    email: j['email'] as String,
+    phone: j['phone'] as String,
+    website: j['website'] as String,
+    address: Address.fromJson(j['address'] as Map<String, dynamic>),
+  );
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'name': name,
+    'username': username,
+    'email': email,
+    'phone': phone,
+    'website': website,
+    'address': address.toJson(),
+  };
+}
+
+// FILE: lib\features\users\users_cache.dart
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:path_provider/path_provider.dart';
+
+import 'user.dart';
+
+class UsersCache {
+  Future<File> _file() async {
+    final dir = await getApplicationDocumentsDirectory();
+    return File('${dir.path}/users.json');
+  }
+
+  Future<void> save(List<User> list) async {
+    final file = await _file();
+    await file.writeAsString(jsonEncode([for (final u in list) u.toJson()]));
+  }
+
+  Future<List<User>?> load() async {
+    final file = await _file();
+    if (!await file.exists()) return null;
+    try {
+      final json = jsonDecode(await file.readAsString()) as List<dynamic>;
+      return [for (final e in json) User.fromJson(e as Map<String, dynamic>)];
+    } on FormatException {
+      return null;
+    } on TypeError {
+      return null;
+    }
+  }
+}
+
+// FILE: lib\features\users\users_model.dart
+import 'package:flutter/foundation.dart';
+
+import '../../core/api/api_exception.dart';
+import 'user.dart';
+import 'user_repository.dart';
+
+sealed class UsersState {
+  const UsersState();
+}
+
+final class UsersLoading extends UsersState {
+  const UsersLoading();
+}
+
+final class UsersLoaded extends UsersState {
+  const UsersLoaded(this.users);
+  final List<User> users;
+}
+
+final class UsersFailed extends UsersState {
+  const UsersFailed(this.error);
+  final ApiException error;
+}
+
+class UsersModel extends ChangeNotifier {
+  UsersModel(this._repo);
+  final UserRepository _repo;
+  UsersState _state = const UsersLoading();
+  bool _fromCache = false;
+  UsersState get state => _state;
+  bool get fromCache => _fromCache;
+
+  List<String> get cities {
+    final s = _state;
+    if (s is! UsersLoaded) return const [];
+    return ({for (final u in s.users) u.address.city}.toList()..sort());
+  }
+
+  Future<void> load() async {
+    if (_state is! UsersLoaded) {
+      _state = const UsersLoading();
+      notifyListeners();
+    }
+    try {
+      final r = await _repo.getAll();
+      _state = UsersLoaded(r.items);
+      _fromCache = r.fromCache;
+    } on ApiException catch (e) {
+      if (_state is! UsersLoaded) _state = UsersFailed(e);
+    }
+    notifyListeners();
+  }
+}
+
+// FILE: lib\features\users\users_screen.dart
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import '../settings/settings_model.dart';
+import 'users_model.dart';
+import 'widgets/users_app_bar_actions.dart';
+import 'widgets/users_error_view.dart';
+import 'widgets/users_list.dart';
+
+class UsersScreen extends StatelessWidget {
+  const UsersScreen({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final model = context.watch<UsersModel>();
+    final city = context.select<SettingsModel, String?>((s) => s.city);
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Users'),
+        actions: const [UsersAppBarActions()],
+      ),
+      body: switch (model.state) {
+        UsersLoading() => const Center(child: CircularProgressIndicator()),
+        UsersFailed(:final error) => UsersErrorView(
+          error: error,
+          onRetry: model.load,
+        ),
+        UsersLoaded(:final users) => UsersList(
+          users: users,
+          city: city,
+          fromCache: model.fromCache,
+          onRetry: model.load,
+        ),
+      },
+    );
+  }
+}
+
+// FILE: lib\features\users\user_detail_screen.dart
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:provider/provider.dart';
+import 'package:url_launcher/url_launcher.dart';
+
+import '../../core/storage/secure_store.dart';
+import 'user.dart';
+
+class UserDetailScreen extends StatelessWidget {
+  const UserDetailScreen({super.key, required this.user});
+  final User user;
+
+  Future<void> _open(BuildContext context, Uri uri) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final ok = await launchUrl(uri);
+    if (!ok) {
+      messenger.showSnackBar(
+        const SnackBar(content: Text('No app can open this')),
+      );
+    }
+  }
+
+  Future<void> _copyToken(BuildContext context) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final store = context.read<SecureStore>();
+    final token = await store.readToken();
+    if (token == null) {
+      messenger.showSnackBar(const SnackBar(content: Text('No token')));
+      return;
+    }
+    await Clipboard.setData(ClipboardData(text: token));
+    messenger.showSnackBar(const SnackBar(content: Text('Token copied')));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final a = user.address;
+    return Scaffold(
+      appBar: AppBar(title: Text(user.name)),
+      body: ListView(
+        children: [
+          ListTile(
+            leading: const Icon(Icons.email_outlined),
+            title: Text(user.email),
+            subtitle: const Text('Email'),
+            onTap: () =>
+                _open(context, Uri(scheme: 'mailto', path: user.email)),
+          ),
+          ListTile(
+            leading: const Icon(Icons.phone_outlined),
+            title: Text(user.phone),
+            subtitle: const Text('Phone'),
+            onTap: () =>
+                _open(context, Uri(scheme: 'tel', path: user.phoneDigits)),
+          ),
+          ListTile(
+            leading: const Icon(Icons.language),
+            title: Text(user.website),
+            subtitle: const Text('Website'),
+            onTap: () => _open(context, Uri.parse('https://${user.website}')),
+          ),
+          ListTile(
+            leading: const Icon(Icons.location_on_outlined),
+            title: Text('${a.street}, ${a.suite}'),
+            subtitle: Text('${a.city}, ${a.zipcode}'),
+          ),
+          if (kDebugMode)
+            Padding(
+              padding: const EdgeInsets.all(16),
+              child: OutlinedButton.icon(
+                onPressed: () => _copyToken(context),
+                icon: const Icon(Icons.key),
+                label: const Text('Copy token to clipboard'),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+// FILE: lib\features\users\user_repository.dart
+import 'dart:developer';
+
+import '../../core/api/api_client.dart';
+import '../../core/api/api_exception.dart';
+import 'user.dart';
+import 'users_cache.dart';
+
+typedef UsersResult = ({List<User> items, bool fromCache});
+
+abstract interface class UserRepository {
+  Future<UsersResult> getAll();
+  Future<User> getById(int id);
+  Future<User> create(User draft);
+}
+
+class HttpUserRepository implements UserRepository {
+  HttpUserRepository(this._api, this._cache);
+  final ApiClient _api;
+  final UsersCache _cache;
+
+  @override
+  Future<UsersResult> getAll() async {
+    try {
+      final fresh = await _fetch();
+      try {
+        await _cache.save(fresh);
+      } catch (_) {}
+      return (items: fresh, fromCache: false);
+    } on NoConnectionException {
+      final saved = await _cache.load();
+      if (saved == null) rethrow;
+      return (items: saved, fromCache: true);
+    }
+  }
+
+  @override
+  Future<User> getById(int id) async =>
+      _parseUser(await _api.getJson('/users/$id'));
+
+  @override
+  Future<User> create(User draft) async =>
+      _parseUser(await _api.postJson('/users', draft.toJson()));
+
+  Future<List<User>> _fetch() async {
+    final json = await _api.getJson('/users');
+    if (json is! List) throw const BadResponseException();
+    try {
+      return [for (final e in json) User.fromJson(e as Map<String, dynamic>)];
+    } on TypeError catch (e) {
+      throw _bad(e);
+    } on FormatException catch (e) {
+      throw _bad(e);
+    }
+  }
+
+  User _parseUser(Object? json) {
+    try {
+      return User.fromJson(json as Map<String, dynamic>);
+    } on TypeError catch (e) {
+      throw _bad(e);
+    } on FormatException catch (e) {
+      throw _bad(e);
+    }
+  }
+
+  BadResponseException _bad(Object e) {
+    log('Bad users payload: $e', name: 'HttpUserRepository');
+    return const BadResponseException('users: a field has the wrong type');
+  }
+}
+
+// FILE: lib\features\users\widgets\offline_banner.dart
+import 'package:flutter/material.dart';
+
+class OfflineBanner extends StatelessWidget {
+  const OfflineBanner({super.key, required this.onRetry});
+
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialBanner(
+      leading: const Icon(Icons.cloud_off),
+      content: const Text('Saved data В· no connection'),
+      actions: [TextButton(onPressed: onRetry, child: const Text('Retry'))],
+    );
+  }
+}
+
+// FILE: lib\features\users\widgets\users_app_bar_actions.dart
+import 'package:flutter/material.dart';
+
+import '../../profile/profile_screen.dart';
+import '../../settings/settings_screen.dart';
+
+class UsersAppBarActions extends StatelessWidget {
+  const UsersAppBarActions({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        IconButton(
+          tooltip: 'Profile',
+          icon: const Icon(Icons.account_circle_outlined),
+          onPressed: () => Navigator.of(context).push(
+            MaterialPageRoute<void>(builder: (_) => const ProfileScreen()),
+          ),
+        ),
+        IconButton(
+          tooltip: 'Settings',
+          icon: const Icon(Icons.settings_outlined),
+          onPressed: () => Navigator.of(context).push(
+            MaterialPageRoute<void>(builder: (_) => const SettingsScreen()),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+// FILE: lib\features\users\widgets\users_empty_state.dart
+import 'package:flutter/material.dart';
+
+class UsersEmptyState extends StatelessWidget {
+  const UsersEmptyState({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return const Center(child: Text('No users in this city'));
+  }
+}
+
+// FILE: lib\features\users\widgets\users_error_view.dart
+import 'package:flutter/material.dart';
+
+import '../../../core/api/api_exception.dart';
+
+class UsersErrorView extends StatelessWidget {
+  const UsersErrorView({super.key, required this.error, required this.onRetry});
+
+  final ApiException error;
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final (icon, title) = switch (error) {
+      NoConnectionException() => (Icons.wifi_off, 'Offline'),
+      RequestTimeoutException() => (Icons.hourglass_disabled, 'No answer'),
+      HttpStatusException(:final statusCode) => (
+      Icons.cloud_off,
+      'Server error $statusCode',
+      ),
+      BadResponseException() => (Icons.error_outline, 'Unexpected answer'),
+    };
+
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 64),
+            const SizedBox(height: 16),
+            Text(title, style: Theme.of(context).textTheme.titleLarge),
+            const SizedBox(height: 8),
+            Text(
+              error is NoConnectionException
+                  ? 'No saved data yet. Connect to the internet and try again.'
+                  : error.message,
+              textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: 16),
+            FilledButton(onPressed: onRetry, child: const Text('Retry')),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// FILE: lib\features\users\widgets\users_list.dart
+import 'package:flutter/material.dart';
+
+import '../user.dart';
+import 'offline_banner.dart';
+import 'user_tile.dart';
+import 'users_empty_state.dart';
+
+class UsersList extends StatelessWidget {
+  const UsersList({
+    super.key,
+    required this.users,
+    required this.city,
+    required this.fromCache,
+    required this.onRetry,
+  });
+
+  final List<User> users;
+  final String? city;
+  final bool fromCache;
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final shown = [
+      for (final u in users)
+        if (city == null || u.address.city == city) u,
+    ];
+
+    return Column(
+      children: [
+        if (fromCache) OfflineBanner(onRetry: onRetry),
+        Expanded(
+          child: shown.isEmpty
+              ? const UsersEmptyState()
+              : ListView.separated(
+            itemCount: shown.length,
+            separatorBuilder: (_, _) => const Divider(height: 1),
+            itemBuilder: (context, i) => UserTile(user: shown[i]),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+// FILE: lib\features\users\widgets\user_tile.dart
+import 'package:flutter/material.dart';
+
+import '../user.dart';
+import '../user_detail_screen.dart';
+
+class UserTile extends StatelessWidget {
+  const UserTile({super.key, required this.user});
+
+  final User user;
+
+  @override
+  Widget build(BuildContext context) {
+    return ListTile(
+      leading: CircleAvatar(child: Text(user.name[0])),
+      title: Text(user.name),
+      subtitle: Text('${user.email} В· ${user.address.city}'),
+      onTap: () => Navigator.of(context).push(
+        MaterialPageRoute<void>(builder: (_) => UserDetailScreen(user: user)),
+      ),
+    );
+  }
+}
+
+// FILE: pubspec.yaml
+name: week13
+description: "A new Flutter project."
+# The following line prevents the package from being accidentally published to
+# pub.dev using `flutter pub publish`. This is preferred for private packages.
+publish_to: 'none' # Remove this line if you wish to publish to pub.dev
+
+# The following defines the version and build number for your application.
+# A version number is three numbers separated by dots, like 1.2.43
+# followed by an optional build number separated by a +.
+# Both the version and the builder number may be overridden in flutter
+# build by specifying --build-name and --build-number, respectively.
+# In Android, build-name is used as versionName while build-number used as versionCode.
+# Read more about Android versioning at https://developer.android.com/studio/publish/versioning
+# In iOS, build-name is used as CFBundleShortVersionString while build-number is used as CFBundleVersion.
+# Read more about iOS versioning at
+# https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
+# In Windows, build-name is used as the major, minor, and patch parts
+# of the product and file versions while build-number is used as the build suffix.
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.13.2
+
+# Dependencies specify other packages that your package needs in order to work.
+# To automatically upgrade your package dependencies to the latest versions
+# consider running `flutter pub upgrade --major-versions`. Alternatively,
+# dependencies can be manually updated by changing the version numbers below to
+# the latest version available on pub.dev. To see which dependencies have newer
+# versions available, run `flutter pub outdated`.
+dependencies:
+  flutter:
+    sdk: flutter
+  http: ^1.6.0
+  provider: ^6.1.5+1
+  shared_preferences: ^2.5.6
+  flutter_secure_storage: ^11.2.0
+  path_provider: ^2.1.6
+  image_picker: ^1.2.4
+  permission_handler: ^13.0.2
+  url_launcher: ^6.3.3
+  # The following adds the Cupertino Icons font to your application.
+  # Use with the CupertinoIcons class for iOS style icons.
+  cupertino_icons: ^1.0.8
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  # The "flutter_lints" package below contains a set of recommended lints to
+  # encourage good coding practices. The lint set provided by the package is
+  # activated in the `analysis_options.yaml` file located at the root of your
+  # package. See that file for information about deactivating specific lint
+  # rules and activating additional ones.
+  flutter_lints: ^6.0.0
+
+# For information on the generic Dart part of this file, see the
+# following page: https://dart.dev/tools/pub/pubspec
+
+# The following section is specific to Flutter packages.
+flutter:
+
+  # The following line ensures that the Material Icons font is
+  # included with your application, so that you can use the icons in
+  # the material Icons class.
+  uses-material-design: true
+
+  # To add assets to your application, add an assets section, like this:
+  # assets:
+  #   - images/a_dot_burr.jpeg
+  #   - images/a_dot_ham.jpeg
+
+  # An image asset can refer to one or more resolution-specific "variants", see
+  # https://flutter.dev/to/resolution-aware-images
+
+  # For details regarding adding assets from package dependencies, see
+  # https://flutter.dev/to/asset-from-package
+
+  # To add custom fonts to your application, add a fonts section here,
+  # in this "flutter" section. Each entry in this list should have a
+  # "family" key with the font family name, and a "fonts" key with a
+  # list giving the asset and other descriptors for the font. For
+  # example:
+  # fonts:
+  #   - family: Schyler
+  #     fonts:
+  #       - asset: fonts/Schyler-Regular.ttf
+  #       - asset: fonts/Schyler-Italic.ttf
+  #         style: italic
+  #   - family: Trajan Pro
+  #     fonts:
+  #       - asset: fonts/TrajanPro.ttf
+  #       - asset: fonts/TrajanPro_Bold.ttf
+  #         weight: 700
+  #
+  # For details regarding fonts from package dependencies,
+  # see https://flutter.dev/to/font-from-package
